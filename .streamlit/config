@@ -1,0 +1,12 @@
+[theme]
+base = "dark"
+primaryColor = "#e50914"
+
+[client]
+showSidebarNavigation = false
+
+[server]
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false
