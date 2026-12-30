@@ -1,0 +1,7 @@
+streamlit==1.69.0
+starlette>=0.40
+uvicorn>=0.30
+python-multipart>=0.0.9
+bcrypt>=4.1
+requests>=2.32
+pillow>=10

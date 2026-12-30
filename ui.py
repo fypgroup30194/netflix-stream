@@ -1,0 +1,343 @@
+"""Streamlit interface. Every run re-validates the session cookie against the database."""
+import base64
+import html
+import io
+import logging
+from urllib.parse import quote_plus, urlparse
+
+import streamlit as st
+from PIL import Image
+
+import auth
+import database as db
+
+log = logging.getLogger("cinered")
+st.set_page_config(page_title="CineRed", page_icon="🎬", layout="wide", initial_sidebar_state="collapsed")
+
+THEME_VARS = {"dark": ("#0b0b0b", "#181818", "#ffffff"), "dim": ("#15181e", "#222733", "#eef0f4"),
+              "light": ("#f5f5f5", "#ffffff", "#141414")}
+PAGE_SIZE = 24
+
+
+def esc(value):
+    return html.escape(str(value or ""), quote=True)
+
+
+def safe_url(url):
+    """Allow https links and images stored in our own database."""
+    if not url:
+        return None
+    if url.startswith("db:"):
+        row = db.one("SELECT mime,data FROM images WHERE id=?", (url[3:],))
+        return f"data:{row['mime']};base64,{base64.b64encode(row['data']).decode()}" if row else None
+    return url if urlparse(url).scheme == "https" else None
+
+
+def poster_box(t):
+    # The text fallback sits underneath; an image that fails to load (empty alt) leaves it visible.
+    src = safe_url(t["poster_url"])
+    img = f'<img src="{esc(src)}" alt="" loading="lazy">' if src else ""
+    return f'<div class="poster"><div class="fallback"><b>{esc(t["title"])}</b><span>{t["year"] or ""}</span></div>{img}</div>'
+
+
+def card(t, rank=None, progress=None):
+    number = f'<em class="rank">{rank}</em>' if rank else ""
+    bar = f'<i class="bar"><i style="width:{int(progress)}%"></i></i>' if progress is not None else ""
+    rating = f"★ {t['rating']:.1f} · " if t["rating"] else ""
+    return (f'<a class="card" href="?title={t["id"]}" target="_self" aria-label="{esc(t["title"])}">{number}{poster_box(t)}{bar}'
+            f'<div class="meta">{esc(t["title"])}<small>{rating}{t["year"] or ""}</small></div></a>')
+
+
+def row(label, items, ranked=False, progress=False):
+    if items:
+        cards = "".join(card(t, i if ranked else None, t.get("progress") if progress else None)
+                        for i, t in enumerate(items, 1))
+        st.html(f'<h3 class="row-title">{esc(label)}</h3><div class="rail">{cards}</div>')
+
+
+def grid(items):
+    st.html(f'<div class="grid">{"".join(card(t) for t in items)}</div>') if items else st.info("Nothing here yet.")
+
+
+def paginate(items, key):
+    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    number = st.number_input(f"Page (of {pages})", 1, pages, key=key) if pages > 1 else 1
+    grid(items[(number - 1) * PAGE_SIZE: number * PAGE_SIZE])
+
+
+def inject_css(theme):
+    bg, panel, fg = THEME_VARS[theme]
+    css = (db.ROOT / "styles.css").read_text()
+    st.html(f"<style>:root{{--bg:{bg};--panel:{panel};--fg:{fg}}}{css}</style>")
+
+
+def navbar(user):
+    links = [("Home", "?"), ("Series", "?view=series"), ("Movies", "?view=movies"), ("Search", "?view=search")]
+    if user:
+        links += [("My List", "?view=mylist"), ("History", "?view=history")]
+        if user["is_admin"]:
+            links.append(("Admin", "?view=admin"))
+    items = "".join(f'<a href="{h}" target="_self">{n}</a>' for n, h in links)
+    account = (f'<a class="btn" href="auth/account" target="_self">{esc(user["name"])}</a>' if user
+               else '<a class="btn red" href="auth/login" target="_self">Sign in</a>')
+    st.html(f'<nav class="nav"><a class="brand" href="?" target="_self">CINERED</a>{items}<span></span>{account}</nav>')
+
+
+def landing():
+    st.html('<section class="hero landing"><div><h1>Films and series, one watchlist.</h1>'
+            '<p>Browse the catalogue, save titles and pick up where you left off.</p>'
+            '<a class="btn red" href="auth/register" target="_self">Get started</a> '
+            '<a class="btn" href="auth/login" target="_self">Sign in</a></div></section>')
+
+
+def recommendations(user, limit=12):
+    seen = db.rows("""SELECT t.genres,t.id FROM titles t WHERE t.id IN
+        (SELECT title_id FROM watchlist WHERE user_id=? UNION SELECT title_id FROM viewing_history WHERE user_id=?)""",
+                   (user["id"], user["id"]))
+    liked = [g for s in seen for g in s["genres"].split(",")]
+    used = {s["id"] for s in seen}
+    candidates = [t for t in db.rows("SELECT * FROM titles") if t["id"] not in used]
+
+    def score(t):
+        return (sum(liked.count(g) for g in t["genres"].split(",")) + 3 * (t["language"] == user["language"]),
+                t["rating"] or 0, t["year"] or 0)
+
+    return sorted(candidates, key=score, reverse=True)[:limit]
+
+
+def library(user, table, limit=100):
+    order = "added_at" if table == "watchlist" else "updated_at"
+    extra = ",x.progress" if table == "viewing_history" else ""
+    return db.rows(f"SELECT t.*{extra} FROM {table} x JOIN titles t ON t.id=x.title_id WHERE x.user_id=? "
+                   f"ORDER BY x.{order} DESC, x.rowid DESC LIMIT ?", (user["id"], limit))
+
+
+def home(user):
+    hero = db.one("SELECT * FROM titles ORDER BY featured DESC, backdrop_url IS NULL, rating DESC, year DESC LIMIT 1")
+    if hero:
+        background = safe_url(hero["backdrop_url"])
+        style = f"background-image:linear-gradient(90deg,#000d,#0003),url('{esc(background)}')" if background else ""
+        st.html(f'<section class="hero" style="{style}"><div><h1>{esc(hero["title"])}</h1><p>{esc(hero["description"])}</p>'
+                f'<a class="btn red" href="?title={hero["id"]}" target="_self">More info</a></div></section>')
+    watching = [t for t in library(user, "viewing_history") if 0 < t["progress"] < 100]
+    row("Continue Watching", watching, progress=True)
+    row("Recommended for you", recommendations(user))
+    activity = """SELECT t.*, (SELECT COUNT(*) FROM viewing_history v WHERE v.title_id=t.id {since}) a,
+                  (SELECT COUNT(*) FROM watchlist w WHERE w.title_id=t.id) b FROM titles t
+                  ORDER BY a DESC, b DESC, t.featured DESC, t.rating DESC, t.year DESC LIMIT ?"""
+    row("Trending Now", db.rows(activity.format(since="AND v.updated_at > datetime('now','-7 day')"), (15,)))
+    row("Top 10 Today", db.rows(activity.format(since="AND v.updated_at > datetime('now','-1 day')"), (10,)), ranked=True)
+    row("Popular on CineRed", db.rows(activity.format(since=""), (15,)))
+    row("New & Popular", db.rows("SELECT * FROM titles ORDER BY year DESC, rating DESC LIMIT 15"))
+    row("Recently Added", db.rows("SELECT * FROM titles ORDER BY added_at DESC, id DESC LIMIT 15"))
+    for category in db.rows("SELECT * FROM categories ORDER BY position,name"):
+        row(category["name"], db.rows(
+            "SELECT t.* FROM titles t JOIN title_categories c ON c.title_id=t.id WHERE c.category_id=? "
+            "ORDER BY t.rating DESC, t.year DESC LIMIT 20", (category["id"],)))
+
+
+def browse(kind=None):
+    st.subheader({"movie": "Movies", "series": "Series", None: "Search"}[kind])
+    a, b, c = st.columns([2, 1, 1])
+    query = a.text_input("Title contains")
+    genres = sorted({g for r in db.rows("SELECT genres FROM titles") for g in r["genres"].split(",") if g})
+    genre = b.selectbox("Genre", ["All"] + genres)
+    language = c.selectbox("Language", ["All"] + [r["language"] for r in db.rows("SELECT DISTINCT language FROM titles ORDER BY 1")])
+    sql, args = "SELECT * FROM titles WHERE instr(lower(title), lower(?))>0 OR ?=''", [query, query]
+    sql = f"SELECT * FROM ({sql}) WHERE 1=1"
+    if kind:
+        sql, args = sql + " AND content_type=?", args + [kind]
+    if genre != "All":
+        sql, args = sql + " AND instr(','||genres||',', ?)>0", args + [f",{genre},"]
+    if language != "All":
+        sql, args = sql + " AND language=?", args + [language]
+    paginate(db.rows(sql + " ORDER BY title", args), f"page-{kind}")
+
+
+def detail(user, title_id):
+    t = db.one("SELECT * FROM titles WHERE id=?", (title_id,))
+    if not t:
+        st.warning("That title was not found.")
+        return
+    background = safe_url(t["backdrop_url"])
+    style = f"background-image:linear-gradient(0deg,var(--bg),#0006),url('{esc(background)}')" if background else ""
+    length = (f"{t['seasons_count']} season(s)" if t["seasons_count"] else
+              f"{t['duration_min']} min" if t["duration_min"] else "")
+    facts = " · ".join(filter(None, [str(t["year"] or ""), f"★ {t['rating']:.1f} (TMDB)" if t["rating"] else "",
+                                     t["content_type"].title(), t["language"], length, t["genres"].replace(",", ", ")]))
+    credits = "".join(f"<p><b>{k}:</b> {esc(v)}</p>" for k, v in
+                      (("Director / creator", t["director"]), ("Cast", t["cast_names"])) if v)
+    st.html(f'<section class="hero detail" style="{style}">{poster_box(t)}<div><h1>{esc(t["title"])}</h1>'
+            f"<p>{esc(facts)}</p><p>{esc(t['description'])}</p>{credits}</div></section>")
+
+    key = (user["id"], t["id"])
+    saved = db.one("SELECT 1 FROM watchlist WHERE user_id=? AND title_id=?", key)
+    history = db.one("SELECT progress FROM viewing_history WHERE user_id=? AND title_id=?", key)
+    a, b, _ = st.columns([1, 1, 3])
+    if a.button("✓ In My List (remove)" if saved else "+ Add to My List"):
+        db.run("DELETE FROM watchlist WHERE user_id=? AND title_id=?" if saved
+               else "INSERT OR IGNORE INTO watchlist(user_id,title_id) VALUES(?,?)", key)
+        st.rerun()
+    upsert = ("INSERT INTO viewing_history(user_id,title_id,progress) VALUES(?,?,?) ON CONFLICT(user_id,title_id) "
+              "DO UPDATE SET progress=excluded.progress, updated_at=CURRENT_TIMESTAMP")
+    if b.button("Mark as watched"):
+        db.run(upsert, (*key, 100))
+        st.rerun()
+    with st.form(f"progress-{t['id']}"):
+        value = st.slider("My progress (%)", 0, 100, history["progress"] if history else 0, 5)
+        if st.form_submit_button("Save progress"):
+            db.run(upsert, (*key, value))
+            st.rerun()
+
+    st.subheader("Trailer")
+    trailer = safe_url(t["trailer_url"])
+    if trailer:
+        st.video(trailer)
+    else:
+        st.link_button("Search YouTube for the trailer",
+                       "https://www.youtube.com/results?search_query=" + quote_plus(f"{t['title']} {t['year']} official trailer"))
+
+    for season in db.rows("SELECT * FROM seasons WHERE title_id=? ORDER BY number", (t["id"],)):
+        with st.expander(season["name"] or f"Season {season['number']}"):
+            for ep in db.rows("SELECT * FROM episodes WHERE season_id=? ORDER BY number", (season["id"],)):
+                st.text(f"{ep['number']}. {ep['name']}\n{ep['overview'] or ''}")
+
+    mine = set(t["genres"].split(","))
+    others = db.rows("SELECT * FROM titles WHERE id<>?", (t["id"],))
+    others.sort(key=lambda o: (len(mine & set(o["genres"].split(","))), o["language"] == t["language"],
+                               o["content_type"] == t["content_type"]), reverse=True)
+    row("More like this", others[:12])
+
+
+def store_image(upload):
+    """Re-encode uploads so only real, bounded images are stored."""
+    image = Image.open(upload)
+    image.thumbnail((1280, 1280))
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=85)
+    return f"db:{db.run('INSERT INTO images(mime,data) VALUES(?,?)', ('image/jpeg', out.getvalue()))}"
+
+
+def title_editor():
+    titles = db.rows("SELECT id,title,year FROM titles ORDER BY title")
+    labels = {None: "➕ Add new title", **{t["id"]: f"{t['title']} ({t['year']})" for t in titles}}
+    chosen = st.selectbox("Title", list(labels), format_func=labels.get)
+    t = db.one("SELECT * FROM titles WHERE id=?", (chosen,)) if chosen else {}
+    current = [r["category_id"] for r in db.rows("SELECT category_id FROM title_categories WHERE title_id=?", (chosen,))]
+    categories = {c["id"]: c["name"] for c in db.rows("SELECT * FROM categories ORDER BY position,name")}
+    with st.form(f"edit-{chosen}"):
+        values = {
+            "title": st.text_input("Title", t.get("title") or ""),
+            "content_type": st.radio("Type", ["movie", "series"], int(t.get("content_type") == "series"), horizontal=True),
+            "year": st.number_input("Release year", 1888, 2100, t.get("year") or 2026),
+            "genres": st.text_input("Genres (comma separated)", t.get("genres") or ""),
+            "language": st.text_input("Language", t.get("language") or "English"),
+            "description": st.text_area("Storyline", t.get("description") or ""),
+            "rating": st.number_input("Rating (0 = none)", 0.0, 10.0, float(t.get("rating") or 0), 0.1) or None,
+            "duration_min": st.number_input("Minutes (0 = none)", 0, 1000, t.get("duration_min") or 0) or None,
+            "seasons_count": st.number_input("Seasons (0 = none)", 0, 100, t.get("seasons_count") or 0) or None,
+            "featured": int(st.checkbox("Featured in hero banner", bool(t.get("featured")))),
+        }
+        for name in ("poster_url", "backdrop_url", "trailer_url"):
+            values[name] = st.text_input(name.replace("_", " ").title() + " (https)", t.get(name) or "") or None
+        poster = st.file_uploader("Upload poster", ["jpg", "jpeg", "png", "webp"])
+        backdrop = st.file_uploader("Upload backdrop", ["jpg", "jpeg", "png", "webp"])
+        picked = st.multiselect("Categories", list(categories), current, format_func=categories.get)
+        if st.form_submit_button("Save"):
+            bad = [k for k in ("poster_url", "backdrop_url", "trailer_url")
+                   if values[k] and not values[k].startswith(("https://", "db:"))]
+            if not values["title"].strip() or bad:
+                st.error("A title is required and links must start with https://")
+                return
+            try:
+                if poster:
+                    values["poster_url"] = store_image(poster)
+                if backdrop:
+                    values["backdrop_url"] = store_image(backdrop)
+                with db.connect() as con:
+                    if chosen:
+                        con.execute(f"UPDATE titles SET {','.join(k + '=?' for k in values)} WHERE id=?",
+                                    [*values.values(), chosen])
+                        tid = chosen
+                    else:
+                        tid = con.execute(f"INSERT INTO titles({','.join(values)}) VALUES({','.join('?' * len(values))})",
+                                          list(values.values())).lastrowid
+                    con.execute("DELETE FROM title_categories WHERE title_id=?", (tid,))
+                    con.executemany("INSERT INTO title_categories VALUES(?,?)", [(tid, c) for c in picked])
+                st.success("Saved.")
+            except Exception:
+                log.exception("Could not save title")
+                st.error("Could not save. The title may already exist, or the image is invalid.")
+    if chosen and st.checkbox("I want to delete this title and its list and history entries"):
+        if st.button("Delete title"):
+            db.backup()
+            db.run("DELETE FROM titles WHERE id=?", (chosen,))
+            st.rerun()
+
+
+def admin(user):
+    if not user["is_admin"]:  # checked on the server, not only hidden in the menu
+        st.error("Administrators only.")
+        return
+    st.subheader("Admin dashboard")
+    for column, (label, sql) in zip(st.columns(4), [
+            ("Movies", "SELECT COUNT(*) n FROM movies"), ("Series", "SELECT COUNT(*) n FROM tv_series"),
+            ("Users", "SELECT COUNT(*) n FROM users"), ("Missing posters", "SELECT COUNT(*) n FROM titles WHERE poster_url IS NULL")]):
+        column.metric(label, db.one(sql)["n"])
+    catalogue, categories, users = st.tabs(["Titles", "Categories", "Users"])
+    with catalogue:
+        title_editor()
+    with categories:
+        with st.form("category", clear_on_submit=True):
+            name = st.text_input("New category").strip()
+            if st.form_submit_button("Add") and name:
+                db.run("INSERT OR IGNORE INTO categories(name) VALUES(?)", (name,))
+        for c in db.rows("SELECT * FROM categories ORDER BY position,name"):
+            a, b = st.columns([4, 1])
+            a.write(c["name"])
+            if b.button("Remove", key=f"cat-{c['id']}"):
+                db.run("DELETE FROM categories WHERE id=?", (c["id"],))
+                st.rerun()
+    with users:
+        for u in db.rows("SELECT id,name,email,is_admin,is_active FROM users ORDER BY id"):
+            a, b = st.columns([4, 1])
+            a.text(f"{u['name']}  {u['email']}  {'(admin)' if u['is_admin'] else ''}")
+            if u["id"] != user["id"] and b.button("Disable" if u["is_active"] else "Enable", key=f"user-{u['id']}"):
+                db.run("UPDATE users SET is_active=1-is_active WHERE id=?", (u["id"],))
+                db.run("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+                st.rerun()
+
+
+def main():
+    cookies = st.context.cookies
+    user = auth.session_user(cookies.get("cr_session"))
+    theme = user["theme"] if user else cookies.get("cr_theme")
+    inject_css(theme if theme in auth.THEMES else "dark")
+    navbar(user)
+    if not user:
+        landing()  # every other page requires a valid session
+    else:
+        params = st.query_params
+        view = params.get("view")
+        if params.get("title", "").isdigit():
+            detail(user, int(params["title"]))
+        elif view in ("movies", "series"):
+            browse("movie" if view == "movies" else "series")
+        elif view == "search":
+            browse()
+        elif view in ("mylist", "history"):
+            st.subheader("My List" if view == "mylist" else "Viewing History")
+            paginate(library(user, "watchlist" if view == "mylist" else "viewing_history"), view)
+        elif view == "admin":
+            admin(user)
+        else:
+            home(user)
+    st.html('<footer>Student project. A catalogue browser only: no films are streamed. Not affiliated with Netflix.<br>'
+            "This product uses the TMDB API but is not endorsed or certified by TMDB.</footer>")
+
+
+try:
+    main()
+except Exception:
+    log.exception("Page failed")
+    st.error("Something went wrong. Please reload the page.")
