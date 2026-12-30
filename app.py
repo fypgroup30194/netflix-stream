@@ -1,5 +1,5 @@
 import streamlit as st
-from database import init_db, list_movies, get_movie, add_to_watchlist, remove_from_watchlist, get_watchlist, add_to_history, get_history, get_preferences, save_preferences, update_profile
+from database import init_db, list_movies, get_movie, add_to_watchlist, remove_from_watchlist, get_watchlist, add_to_history, get_history, get_preferences, save_preferences, update_profile, get_poster_url
 from auth import register_user, authenticate_user
 from styles import load_css
 
@@ -54,7 +54,7 @@ def auth_screen():
 def render_card(movie, prefix):
     with st.container():
         if movie.get("poster_url"):
-            st.image(movie["poster_url"],use_container_width=True)
+            st.image(get_poster_url(movie),use_container_width=True)
         st.markdown(f"<div class='poster-title'>{movie['title']}</div>",unsafe_allow_html=True)
         st.caption(f"{movie.get('year') or '—'}  ·  ★ {movie.get('rating') or '—'}")
         if st.button("More info",key=f"{prefix}_{movie['id']}",use_container_width=True):
@@ -75,7 +75,7 @@ def render_detail():
     st.markdown("<div class='section-rule'></div>",unsafe_allow_html=True)
     left,right=st.columns([1,2.3],gap="large")
     with left:
-        if movie["poster_url"]: st.image(movie["poster_url"],use_container_width=True)
+        if movie["poster_url"]: st.image(get_poster_url(movie),use_container_width=True)
     with right:
         st.markdown(f"<div class='detail-kicker'>{movie['content_type'].upper()}  ·  {movie['year']}  ·  ★ {movie['rating']}</div>",unsafe_allow_html=True)
         st.title(movie["title"])
