@@ -3,13 +3,16 @@ import base64
 import html
 import io
 import logging
+import os
 from urllib.parse import quote_plus, urlparse
 
+import requests
 import streamlit as st
 from PIL import Image
 
 import auth
 import database as db
+import tmdb_import
 
 log = logging.getLogger("cinered")
 THEME_VARS = {"dark": ("#0b0b0b", "#181818", "#ffffff"), "dim": ("#15181e", "#222733", "#eef0f4"),
@@ -340,6 +343,22 @@ def title_editor():
             st.rerun()
 
 
+def poster_import():
+    key = os.getenv("TMDB_API_KEY")
+    if not key:
+        st.info('Add TMDB_API_KEY = "your key" to the app\'s Secrets, then reboot the app.')
+    elif st.button("Import posters and details from TMDB", type="primary"):
+        bar = st.progress(0.0, "Starting...")
+        try:
+            done, missed = tmdb_import.import_all(requests.Session(), key, lambda p, name: bar.progress(p, name))
+            st.success(f"Updated {done} titles. Not matched: {', '.join(missed) or 'none'}")
+        except PermissionError as error:
+            st.error(str(error))
+    if db.SNAPSHOT.exists():
+        st.write("Upload this file to GitHub so the posters are still there after a reboot.")
+        st.download_button("Download tmdb_snapshot.json", db.SNAPSHOT.read_bytes(), "tmdb_snapshot.json")
+
+
 def admin(user):
     if not user["is_admin"]:  # checked on the server, not only hidden in the menu
         st.error("Administrators only.")
@@ -349,7 +368,9 @@ def admin(user):
             ("Movies", "SELECT COUNT(*) n FROM movies"), ("Series", "SELECT COUNT(*) n FROM tv_series"),
             ("Users", "SELECT COUNT(*) n FROM users"), ("Missing posters", "SELECT COUNT(*) n FROM titles WHERE poster_url IS NULL")]):
         column.metric(label, db.one(sql)["n"])
-    catalogue, categories, users = st.tabs(["Titles", "Categories", "Users"])
+    posters, catalogue, categories, users = st.tabs(["Posters", "Titles", "Categories", "Users"])
+    with posters:
+        poster_import()
     with catalogue:
         title_editor()
     with categories:

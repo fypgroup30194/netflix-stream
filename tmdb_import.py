@@ -117,6 +117,29 @@ def check_links(session):
     return cleared
 
 
+def import_all(session, key, progress=None):
+    """Import every title not yet matched. Returns (number updated, names not matched)."""
+    done, missed = 0, []
+    todo = db.rows("SELECT * FROM titles WHERE tmdb_id IS NULL")
+    for number, t in enumerate(todo, 1):
+        try:
+            if import_title(session, key, t):
+                done += 1
+                log.info("OK   %s", t["title"])
+            else:
+                missed.append(t["title"])
+        except requests.RequestException as error:
+            status = getattr(error.response, "status_code", None)
+            if status == 401:
+                raise PermissionError("TMDB rejected the key.")
+            missed.append(t["title"])
+            log.warning("FAIL %s (%s %s)", t["title"], type(error).__name__, status or "")  # never log the URL
+        if progress:
+            progress(number / len(todo), t["title"])
+    db.export_snapshot()
+    return done, missed
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser()
@@ -128,21 +151,7 @@ def main():
     if args.check:
         log.info("Cleared %d dead links. Run again without --check to refill them.", check_links(session))
         return
-    key, done, missed = api_key(), 0, []
-    for t in db.rows("SELECT * FROM titles WHERE tmdb_id IS NULL"):
-        try:
-            if import_title(session, key, t):
-                done += 1
-                log.info("OK   %s", t["title"])
-            else:
-                missed.append(t["title"])
-        except requests.RequestException as error:
-            status = getattr(error.response, "status_code", None)
-            if status == 401:
-                raise SystemExit("TMDB rejected the key.")
-            missed.append(t["title"])
-            log.warning("FAIL %s (%s %s)", t["title"], type(error).__name__, status or "")  # never log the URL
-    db.export_snapshot()
+    done, missed = import_all(session, api_key())
     log.info("Saved tmdb_snapshot.json (commit it with your code).")
     log.info("Updated %d titles. Not matched: %s", done, ", ".join(missed) or "none")
 
