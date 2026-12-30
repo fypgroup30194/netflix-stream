@@ -93,6 +93,23 @@ def destroy_session(token):
         db.run("DELETE FROM sessions WHERE token_hash=?", (_digest(token),))
 
 
+def update_account(user_id, name, theme, language, current="", new=""):
+    name = name.strip()
+    if not 1 <= len(name) <= 60 or theme not in THEMES or language not in LANGUAGES:
+        raise AuthError("Check the values and try again.")
+    if new:
+        stored = db.one("SELECT password_hash FROM users WHERE id=?", (user_id,))["password_hash"]
+        if not verify_password(current, stored):
+            raise AuthError("Current password is wrong.")
+        check_password_rules(new)
+    with db.connect() as con:
+        con.execute("UPDATE users SET name=? WHERE id=?", (name, user_id))
+        con.execute("UPDATE user_preferences SET theme=?,language=? WHERE user_id=?", (theme, language, user_id))
+        if new:
+            con.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new), user_id))
+            con.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))  # sign out everywhere
+
+
 def bootstrap_admin():
     """Create the first admin from environment variables or Streamlit secrets."""
     email, password = os.getenv("ADMIN_EMAIL"), os.getenv("ADMIN_PASSWORD")

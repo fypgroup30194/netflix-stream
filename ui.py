@@ -1,4 +1,4 @@
-"""Streamlit interface. Every run re-validates the session cookie against the database."""
+"""Streamlit interface. The session token stays on the server and is re-validated on every run."""
 import base64
 import html
 import io
@@ -12,11 +12,15 @@ import auth
 import database as db
 
 log = logging.getLogger("cinered")
-st.set_page_config(page_title="CineRed", page_icon="🎬", layout="wide", initial_sidebar_state="collapsed")
-
 THEME_VARS = {"dark": ("#0b0b0b", "#181818", "#ffffff"), "dim": ("#15181e", "#222733", "#eef0f4"),
               "light": ("#f5f5f5", "#ffffff", "#141414")}
 PAGE_SIZE = 24
+ROWS_AT_FIRST = 5
+
+
+def go(view, title=None):
+    """Change page without reloading the browser, so the session is kept."""
+    st.session_state.view, st.session_state.title = view, title
 
 
 def esc(value):
@@ -40,29 +44,37 @@ def poster_box(t):
     return f'<div class="poster"><div class="fallback"><b>{esc(t["title"])}</b><span>{t["year"] or ""}</span></div>{img}</div>'
 
 
-def card(t, rank=None, progress=None):
-    number = f'<em class="rank">{rank}</em>' if rank else ""
-    bar = f'<i class="bar"><i style="width:{int(progress)}%"></i></i>' if progress is not None else ""
-    rating = f"★ {t['rating']:.1f} · " if t["rating"] else ""
-    return (f'<a class="card" href="?title={t["id"]}" target="_self" aria-label="{esc(t["title"])}">{number}{poster_box(t)}{bar}'
-            f'<div class="meta">{esc(t["title"])}<small>{rating}{t["year"] or ""}</small></div></a>')
+def card(t, key, rank=None, progress=None):
+    with st.container(key=f"card-{key}", width=170):
+        number = f'<em class="rank">{rank}</em>' if rank else ""
+        bar = f'<i class="bar"><i style="width:{int(progress)}%"></i></i>' if progress is not None else ""
+        rating = f"★ {t['rating']:.1f} · " if t["rating"] else ""
+        st.html(f'<div class="card">{number}{poster_box(t)}{bar}<div class="meta"><small>{rating}{t["year"] or ""}</small></div></div>')
+        st.button(t["title"], key=f"open-{key}", on_click=go, args=("title", t["id"]), width="stretch")
 
 
 def row(label, items, ranked=False, progress=False):
     if items:
-        cards = "".join(card(t, i if ranked else None, t.get("progress") if progress else None)
-                        for i, t in enumerate(items, 1))
-        st.html(f'<h3 class="row-title">{esc(label)}</h3><div class="rail">{cards}</div>')
+        st.html(f'<h3 class="row-title">{esc(label)}</h3>')
+        slug = "".join(c for c in label.lower() if c.isalnum())
+        with st.container(key=f"rail-{slug}", horizontal=True):
+            for i, t in enumerate(items, 1):
+                card(t, f"{slug}-{t['id']}", i if ranked else None, t.get("progress") if progress else None)
 
 
-def grid(items):
-    st.html(f'<div class="grid">{"".join(card(t) for t in items)}</div>') if items else st.info("Nothing here yet.")
+def grid(items, key):
+    if not items:
+        st.info("Nothing here yet.")
+        return
+    with st.container(key=f"grid-{key}", horizontal=True):
+        for t in items:
+            card(t, f"{key}-{t['id']}")
 
 
 def paginate(items, key):
     pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
-    number = st.number_input(f"Page (of {pages})", 1, pages, key=key) if pages > 1 else 1
-    grid(items[(number - 1) * PAGE_SIZE: number * PAGE_SIZE])
+    number = st.number_input(f"Page (of {pages})", 1, pages, key=f"page-{key}") if pages > 1 else 1
+    grid(items[(number - 1) * PAGE_SIZE: number * PAGE_SIZE], key)
 
 
 def inject_css(theme):
@@ -72,22 +84,71 @@ def inject_css(theme):
 
 
 def navbar(user):
-    links = [("Home", "?"), ("Series", "?view=series"), ("Movies", "?view=movies"), ("Search", "?view=search")]
-    if user:
-        links += [("My List", "?view=mylist"), ("History", "?view=history")]
-        if user["is_admin"]:
-            links.append(("Admin", "?view=admin"))
-    items = "".join(f'<a href="{h}" target="_self">{n}</a>' for n, h in links)
-    account = (f'<a class="btn" href="auth/account" target="_self">{esc(user["name"])}</a>' if user
-               else '<a class="btn red" href="auth/login" target="_self">Sign in</a>')
-    st.html(f'<nav class="nav"><a class="brand" href="?" target="_self">CINERED</a>{items}<span></span>{account}</nav>')
+    links = [("Home", "home"), ("Series", "series"), ("Movies", "movies"), ("Search", "search"),
+             ("My List", "mylist"), ("History", "history"), ("Account", "account")]
+    if user["is_admin"]:
+        links.append(("Admin", "admin"))
+    with st.container(key="nav", horizontal=True, vertical_alignment="center"):
+        st.html('<span class="brand">CINERED</span>', width="content")
+        for name, view in links:
+            st.button(name, key=f"nav-{view}", on_click=go, args=(view,), type="tertiary")
 
 
-def landing():
+def start_session(user_id):
+    st.session_state.clear()
+    st.session_state.token = auth.create_session(user_id)
+
+
+def sign_out():
+    auth.destroy_session(st.session_state.get("token"))
+    st.session_state.clear()
+
+
+def welcome():
     st.html('<section class="hero landing"><div><h1>Films and series, one watchlist.</h1>'
-            '<p>Browse the catalogue, save titles and pick up where you left off.</p>'
-            '<a class="btn red" href="auth/register" target="_self">Get started</a> '
-            '<a class="btn" href="auth/login" target="_self">Sign in</a></div></section>')
+            '<p>Browse the catalogue, save titles and pick up where you left off.</p></div></section>')
+    _, middle, _ = st.columns([1, 2, 1])
+    with middle:
+        sign_in, sign_up = st.tabs(["Sign in", "Create account"])
+        with sign_in, st.form("login"):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            if st.form_submit_button("Sign in"):
+                try:
+                    start_session(auth.authenticate(email, password)["id"])
+                    st.rerun()
+                except auth.AuthError as error:
+                    st.error(str(error))
+        with sign_up, st.form("register"):
+            name = st.text_input("Name")
+            new_email = st.text_input("Email")
+            new_password = st.text_input("Password (8+ characters, letters and numbers)", type="password")
+            if st.form_submit_button("Create account"):
+                try:
+                    start_session(auth.register(name, new_email, new_password))
+                    st.rerun()
+                except auth.AuthError as error:
+                    st.error(str(error))
+
+
+def account(user):
+    st.subheader("Your account")
+    st.text(user["email"])
+    with st.form("account"):
+        name = st.text_input("Name", user["name"])
+        theme = st.selectbox("Theme", auth.THEMES, auth.THEMES.index(user["theme"]))
+        language = st.selectbox("Preferred content language", auth.LANGUAGES, auth.LANGUAGES.index(user["language"]))
+        current = st.text_input("Current password (only to change it)", type="password")
+        new = st.text_input("New password (optional)", type="password")
+        if st.form_submit_button("Save changes"):
+            try:
+                auth.update_account(user["id"], name, theme, language, current, new)
+                if new:
+                    start_session(user["id"])  # other sessions were signed out
+                st.rerun()
+            except auth.AuthError as error:
+                st.error(str(error))
+    st.button("Sign out", on_click=sign_out)
 
 
 def recommendations(user, limit=12):
@@ -117,23 +178,27 @@ def home(user):
     if hero:
         background = safe_url(hero["backdrop_url"])
         style = f"background-image:linear-gradient(90deg,#000d,#0003),url('{esc(background)}')" if background else ""
-        st.html(f'<section class="hero" style="{style}"><div><h1>{esc(hero["title"])}</h1><p>{esc(hero["description"])}</p>'
-                f'<a class="btn red" href="?title={hero["id"]}" target="_self">More info</a></div></section>')
+        st.html(f'<section class="hero" style="{style}"><div><h1>{esc(hero["title"])}</h1><p>{esc(hero["description"])}</p></div></section>')
+        st.button("More info", key="hero-more", type="primary", on_click=go, args=("title", hero["id"]))
     watching = [t for t in library(user, "viewing_history") if 0 < t["progress"] < 100]
     row("Continue Watching", watching, progress=True)
     row("Recommended for you", recommendations(user))
     activity = """SELECT t.*, (SELECT COUNT(*) FROM viewing_history v WHERE v.title_id=t.id {since}) a,
                   (SELECT COUNT(*) FROM watchlist w WHERE w.title_id=t.id) b FROM titles t
                   ORDER BY a DESC, b DESC, t.featured DESC, t.rating DESC, t.year DESC LIMIT ?"""
-    row("Trending Now", db.rows(activity.format(since="AND v.updated_at > datetime('now','-7 day')"), (15,)))
+    row("Trending Now", db.rows(activity.format(since="AND v.updated_at > datetime('now','-7 day')"), (12,)))
     row("Top 10 Today", db.rows(activity.format(since="AND v.updated_at > datetime('now','-1 day')"), (10,)), ranked=True)
-    row("Popular on CineRed", db.rows(activity.format(since=""), (15,)))
-    row("New & Popular", db.rows("SELECT * FROM titles ORDER BY year DESC, rating DESC LIMIT 15"))
-    row("Recently Added", db.rows("SELECT * FROM titles ORDER BY added_at DESC, id DESC LIMIT 15"))
-    for category in db.rows("SELECT * FROM categories ORDER BY position,name"):
+    row("Popular on CineRed", db.rows(activity.format(since=""), (12,)))
+    row("New & Popular", db.rows("SELECT * FROM titles ORDER BY year DESC, rating DESC LIMIT 12"))
+    row("Recently Added", db.rows("SELECT * FROM titles ORDER BY added_at DESC, id DESC LIMIT 12"))
+    categories = db.rows("SELECT * FROM categories ORDER BY position,name")
+    shown = st.session_state.get("rows", ROWS_AT_FIRST)
+    for category in categories[:shown]:
         row(category["name"], db.rows(
             "SELECT t.* FROM titles t JOIN title_categories c ON c.title_id=t.id WHERE c.category_id=? "
-            "ORDER BY t.rating DESC, t.year DESC LIMIT 20", (category["id"],)))
+            "ORDER BY t.rating DESC, t.year DESC LIMIT 12", (category["id"],)))
+    if shown < len(categories):
+        st.button("Show more categories", on_click=lambda: st.session_state.update(rows=shown + 5))
 
 
 def browse(kind=None):
@@ -151,7 +216,7 @@ def browse(kind=None):
         sql, args = sql + " AND instr(','||genres||',', ?)>0", args + [f",{genre},"]
     if language != "All":
         sql, args = sql + " AND language=?", args + [language]
-    paginate(db.rows(sql + " ORDER BY title", args), f"page-{kind}")
+    paginate(db.rows(sql + " ORDER BY title", args), kind or "search")
 
 
 def detail(user, title_id):
@@ -309,18 +374,16 @@ def admin(user):
 
 
 def main():
-    cookies = st.context.cookies
-    user = auth.session_user(cookies.get("cr_session"))
-    theme = user["theme"] if user else cookies.get("cr_theme")
-    inject_css(theme if theme in auth.THEMES else "dark")
-    navbar(user)
+    st.set_page_config(page_title="CineRed", page_icon="🎬", layout="wide", initial_sidebar_state="collapsed")
+    user = auth.session_user(st.session_state.get("token"))
+    inject_css(user["theme"] if user else "dark")
     if not user:
-        landing()  # every other page requires a valid session
+        welcome()  # every other page requires a valid session
     else:
-        params = st.query_params
-        view = params.get("view")
-        if params.get("title", "").isdigit():
-            detail(user, int(params["title"]))
+        navbar(user)
+        view = st.session_state.get("view", "home")
+        if view == "title":
+            detail(user, st.session_state.title)
         elif view in ("movies", "series"):
             browse("movie" if view == "movies" else "series")
         elif view == "search":
@@ -328,16 +391,11 @@ def main():
         elif view in ("mylist", "history"):
             st.subheader("My List" if view == "mylist" else "Viewing History")
             paginate(library(user, "watchlist" if view == "mylist" else "viewing_history"), view)
+        elif view == "account":
+            account(user)
         elif view == "admin":
             admin(user)
         else:
             home(user)
     st.html('<footer>Student project. A catalogue browser only: no films are streamed. Not affiliated with Netflix.<br>'
             "This product uses the TMDB API but is not endorsed or certified by TMDB.</footer>")
-
-
-try:
-    main()
-except Exception:
-    log.exception("Page failed")
-    st.error("Something went wrong. Please reload the page.")

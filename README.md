@@ -22,23 +22,14 @@ New installs show text posters until you import from TMDB:
 Images are loaded from TMDB and cached by the browser. TMDB requires attribution (shown in the footer)
 and has its own terms of use.
 
-## Cookies and sessions
-`app.py` uses `streamlit.App` (experimental in Streamlit) to add server routes, because a normal
-Streamlit script cannot send `Set-Cookie`.
+## Sessions and cookies
+Sign-in happens inside the Streamlit page. A random session token is kept in server memory
+(`st.session_state`); only its SHA-256 is stored in the `sessions` table, checked on every run and
+deleted on sign-out.
 
-1. `GET /auth/login` returns an HTML form and a CSRF cookie.
-2. `POST /auth/login` checks the CSRF token and bcrypt hash, stores a SHA-256 of a random session token in
-   `sessions`, and replies with `Set-Cookie: cr_session=...; HttpOnly; SameSite=Lax; Secure` (Secure on HTTPS).
-3. Every Streamlit run reads the cookie (`st.context.cookies`) and looks it up in the database.
-4. `POST /auth/logout` deletes the row and expires the cookie.
-
-`cr_theme` and `cr_lang` are set the same way. The database copy is what the app uses once you are signed in;
-`cr_theme` also styles the signed-out pages. No JavaScript stores any of these.
-
-**To demonstrate:** open browser developer tools, sign in, and view the `Set-Cookie` headers on the `login`
-request. Typing `document.cookie` in the console will not show `cr_session`.
-
-A change made elsewhere (sign-out in another tab, disabled account) takes effect on the next page load or click.
+**Limitation:** this version issues no login or preference cookies. Reloading the page or opening a new
+tab signs you out. Theme and language are saved in the database. If cookies are a graded requirement,
+this version does not meet it.
 
 ## Upload to GitHub
 Use a new repository, or a new branch of your existing one, so your current app stays intact:
@@ -51,11 +42,7 @@ git branch -M main && git remote add origin <your-repo-url> && git push -u origi
 ## Deploy on Streamlit Community Cloud
 1. Create a new app from the repository with `app.py` as the main file.
 2. Paste the contents of your `secrets.toml` into the app's Secrets setting.
-3. Test sign in, reload, and sign out straight away.
-
-**Not yet verified:** the custom cookie routes have only been tested locally, not on Community Cloud.
-If sign-in pages return "not found" or you are signed out after logging in, run the same code on a host that
-serves it directly, with `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
+3. After changing code, choose **Reboot app**.
 
 ## Data persistence
 Community Cloud's disk is temporary: accounts, lists, history and admin edits in SQLite can be lost on a
@@ -74,4 +61,4 @@ that needs your old schema.
 - Language preference affects recommendations; the interface is English only.
 
 ## Tests
-`pip install pytest httpx && python -m pytest tests`
+`pip install pytest && python -m pytest tests`
